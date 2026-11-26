@@ -10,6 +10,6 @@ Status is one of: not started, in progress, awaiting approval, approved, skipped
 | 4 | Model and landscape | not started | | | | |
 | 5 | Light and export | not started | | | | |
 | 6 | Scene and story | not started | | | | |
-| 7 | Posters, stills, film | not started | | | | |
-| 8 | Wiring and performance | not started | | | | |
+| 7 | Posters, stills, reel, film | not started | | | | reel: · film: |
+| 8 | Wiring, performance, reel player | not started | | | | 8a live scene: · 8b reel player: |
 | 9 | Acceptance | not started | | | | |
