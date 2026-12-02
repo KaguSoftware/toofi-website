@@ -372,6 +372,26 @@ describe("StoryReel", () => {
     expect(seeks).toHaveLength(settled);
   });
 
+  it("follows the scroll tightly with Lenis on, where the page scroll is already eased, and loosely under ?lenis=0", () => {
+    const headAfterScroll = (search: string) => {
+      window.history.replaceState(null, "", `/${search}`);
+      const reel = mount();
+      fake(reel.opening).currentTime = INTRO_HOLD_SECONDS + 3;
+      tick();
+      reel.scroll.current.progress = 0.2; // the first stop
+      Object.assign(fake(reel.tour), { readyState: 4 });
+      ticks(3);
+      const head = reel.rig.current.head;
+      cleanup();
+      return head;
+    };
+    const native = headAfterScroll("?lenis=0");
+    const lenis = headAfterScroll("");
+    window.history.replaceState(null, "", "/");
+    expect(lenis).toBeGreaterThan(native);
+    expect(lenis).toBeLessThanOrEqual(BEATS[0].at);
+  });
+
   it("goes back to the gate, not to the opening, when the visitor scrolls back to the top", () => {
     const reel = mount();
     reel.scroll.current.progress = 1;

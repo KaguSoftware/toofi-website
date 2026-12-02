@@ -43,6 +43,12 @@ vi.mock("@gsap/react", () => ({
   },
 }));
 
+const lenis = vi.hoisted(() => ({ wanted: false, stop: vi.fn(), start: vi.fn() }));
+vi.mock("./smoothScroll", () => ({
+  lenisWanted: () => lenis.wanted,
+  startLenis: () => (lenis.start(), lenis.stop),
+}));
+
 import StoryScroll, { CAPTIONS, LAST_CAPTION_END } from "./StoryScroll";
 
 const triggers = () => g.triggers as Trigger[];
@@ -148,6 +154,24 @@ describe("StoryScroll", () => {
     expect(root.dataset.scroll).toBeUndefined();
     render(<StoryScroll root={createRef<HTMLElement>()} scroll={{ current: { progress: 0 } }} />);
     expect(triggers()).toHaveLength(0);
+  });
+
+  it("leaves the page scroll native under ?lenis=0", () => {
+    lenis.wanted = false;
+    const { ref } = mountRoot(2);
+    render(<StoryScroll root={ref} scroll={{ current: { progress: 0 } }} />);
+    expect(lenis.start).not.toHaveBeenCalled();
+  });
+
+  it("smooths the page scroll with Lenis, and stops it on cleanup", () => {
+    lenis.wanted = true;
+    const { ref } = mountRoot(2);
+    const view = render(<StoryScroll root={ref} scroll={{ current: { progress: 0 } }} />);
+    expect(lenis.start).toHaveBeenCalledTimes(1);
+    expect(lenis.stop).not.toHaveBeenCalled();
+    view.unmount();
+    expect(lenis.stop).toHaveBeenCalledTimes(1);
+    lenis.wanted = false;
   });
 
   it("registers the plugins", () => {

@@ -2,7 +2,7 @@
 
 The showcase on Home: an opening shot that plays by itself, a scroll-driven tour of five stops with bilingual captions, then free exploring (orbit, walk, clickable homes, day and dusk, sound). The opening and the tour are video, "the reel", recorded from the live scene; the live scene itself, built on [`../scene/`](../scene/README.md), is fetched only when a visitor asks to explore. It adds nothing to the scene folder: the world, the model loading and the capability rules are imported from there.
 
-Stack, all pinned in `package.json`: React Three Fiber 9.8, `@react-three/postprocessing` 3.2 on `postprocessing` 6.39, Theatre.js core 0.7 (camera keyframes; Studio is a dev dependency), GSAP 3.15 with ScrollTrigger and `@gsap/react` 2.1. The reel needs none of them except GSAP.
+Stack, all pinned in `package.json`: React Three Fiber 9.8, `@react-three/postprocessing` 3.2 on `postprocessing` 6.39, Theatre.js core 0.7 (camera keyframes; Studio is a dev dependency), GSAP 3.15 with ScrollTrigger and `@gsap/react` 2.1, Lenis 1.3 (smooth page scroll). The reel needs none of them except GSAP and Lenis.
 
 ## What a visitor gets
 
@@ -31,6 +31,7 @@ ZaitunExperience.tsx   the only component a page uses: stills, capability, the s
 ├─ UnitPanel.tsx       the home that was clicked: type, size, status, price, links
 ├─ Joystick.tsx        touch stick for walk mode
 ├─ StoryScroll.tsx     GSAP ScrollTrigger: scroll progress and caption fades        (lazy chunk)
+├─ smoothScroll.ts     Lenis on GSAP's ticker; the reel's spring time to match      (Lenis is its own lazy chunk)
 └─ ExperienceCanvas.tsx   the <Canvas> and the quality level                        (lazy chunk, after three.js; on "Explore" only)
    └─ ExperienceRoot.tsx  everything inside the canvas, the frame-rate monitor and the render pass
       ├─ ExperienceWorld.tsx  the scene's world + day and dusk + light shafts
@@ -71,7 +72,7 @@ Plain modules:
 The story is one Theatre.js sequence, 86 units long (`beats.ts`). Visitors see it as the reel; the live camera plays it only when the reel is recorded (see "The reel" below), so what follows describes both.
 
 - **0 to 14, the opening.** Holds still on its poster frame for 2 seconds (`INTRO_HOLD_SECONDS`), then plays by the clock under a 2.39:1 letterbox, which opens at the visitor's first scroll, key or touch. Each owner start view (`tweaks.startView`) has its own opening: it starts on that view's poster frame and ends outside the main gate. A scroll during the opening cuts to the tour (the reel) or fast-forwards the live camera along its path (a recording).
-- **14 to 86, the tour.** Follows the scroll: entrance, boulevard, courtyard villa (home ZH-V05), garden and amenities, aerial. Each stop's panel adds one fifth to the progress as it rises to fill the screen. The camera stays with the captions: the reel's playhead follows the scroll on a critically damped spring (`follow` in `beats.ts`), about 0.3 s behind the captions: it eases away, and after the visitor stops it coasts to rest instead of halting, which smooths wheel notches too; a flick through the whole tour is caught up in about 1.5 s. The recording's live camera uses the plainer `approach`. Either way the camera glides along the authored path, never jumping. Only one caption shows at a time, however fast the scroll. The last stop holds the final aerial for almost half a screen more; its caption leaves just before the stage does.
+- **14 to 86, the tour.** Follows the scroll: entrance, boulevard, courtyard villa (home ZH-V05), garden and amenities, aerial. Each stop's panel adds one fifth to the progress as it rises to fill the screen. The camera stays with the captions: Lenis smooths the page scroll itself (`smoothScroll.ts`, lerp 0.1; touch stays native, reduced motion is honoured, it stops while the explorer locks the page), so a mouse wheel no longer moves the page a whole notch at once, and the reel's playhead follows the scroll on a critically damped spring (`follow` in `beats.ts`) of 0.08 s: it eases away and, after the visitor stops, coasts to rest instead of halting. Without Lenis (`?lenis=0`, to compare) the spring is 0.3 s, which hides the wheel notches at the cost of trailing the captions; the A/B behind the choice: mouse-wheel page jump 100 → 22 px a frame, captions to picture 37 → 9 tour frames apart. The recording's live camera uses the plainer `approach`. Either way the camera glides along the authored path, never jumping. Only one caption shows at a time, however fast the scroll. The last stop holds the final aerial for almost half a screen more; its caption leaves just before the stage does.
 - **A visitor who stays at the top**: the reel rests on the gate. (The live story drifted into the scene's slow circuit after five seconds, `tourPose` in `../scene/viewpoints.ts`; the reel does not record it.)
 
 `story.test.ts` flies the whole sequence and fails if the camera passes through the ground, a building, a lamp or a tree crown, pans faster than 32 degrees per sequence second, or fails to ease into a resting frame.

@@ -7,6 +7,7 @@ import { INTRO_SECONDS, follow, scrollToPosition } from "./beats";
 import { playsReel } from "../scene/capability";
 import { CODEC_ORDER, REEL_FPS, TOUR_FRAMES, TOUR_FRAMES_PER_UNIT, TOUR_FRAME_CAP, TOUR_GOP, bestCodec, openingPosition, playableCodecs, reelFileOf, reelShape, reelSources, tourTime, type ReelCodec } from "./reel";
 import { TourDecoder } from "./reelDecoder";
+import { reelSmoothSeconds } from "./smoothScroll";
 import { FrameCache, frameTime, framePair, missingFrame, tourFrameAt } from "./reelFrames";
 import type { RigState, ScrollState } from "./types";
 
@@ -455,6 +456,7 @@ export default function StoryReel({ view, playing, active = true, scroll, rig, o
     if (!active) return;
     let raf = 0;
     let last = performance.now();
+    const smooth = reelSmoothSeconds();
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
       const dt = Math.min((now - last) / 1000, MAX_FRAME_SECONDS);
@@ -471,7 +473,7 @@ export default function StoryReel({ view, playing, active = true, scroll, rig, o
         if (progress > AT_TOP) endIntro();
       }
       if (s.part === "tour") {
-        const next = follow(Math.max(s.head, INTRO_SECONDS), s.velocity, scrollToPosition(progress), dt);
+        const next = follow(Math.max(s.head, INTRO_SECONDS), s.velocity, scrollToPosition(progress), dt, smooth);
         s.head = next.head;
         s.velocity = next.velocity;
         const decoder = s.decoder;

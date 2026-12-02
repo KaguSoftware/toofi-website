@@ -5,6 +5,7 @@ import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
 import { useGSAP } from "@gsap/react";
 import type { ScrollState } from "./types";
+import { lenisWanted, startLenis } from "./smoothScroll";
 
 gsap.registerPlugin(ScrollTrigger, useGSAP);
 
@@ -97,7 +98,9 @@ export default function StoryScroll({ root, scroll, onProgress }: StoryScrollPro
 
       markReady(el, true);
       ScrollTrigger.refresh();
+      const stopLenis = lenisWanted() ? startLenis() : null;
       return () => {
+        stopLenis?.();
         markReady(el, false);
         setProgress(scroll.current, 0);
       };
