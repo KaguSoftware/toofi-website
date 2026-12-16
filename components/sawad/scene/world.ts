@@ -4,10 +4,7 @@ import {
   BufferGeometry,
   Color,
   CylinderGeometry,
-  DirectionalLight,
   DoubleSide,
-  FogExp2,
-  HemisphereLight,
   IcosahedronGeometry,
   InstancedMesh,
   Material,
@@ -47,22 +44,13 @@ import {
   type TreeInstance,
   type VillaPlot,
 } from "./layout";
-import { disposeObject } from "./compoundModel";
 import type { QualityTier, SceneVariant } from "./types";
 
-export type World = {
-  scene: Scene;
-  sun: DirectionalLight;
-  water: Mesh;
-  /** Unit vector toward the sun. */
-  sunDirection: Vector3;
-  update: (timeSec: number) => void;
-  /** Swaps the procedural architecture for the baked model. dispose() then frees the model. */
-  setArchitecture: (object: Object3D) => void;
-  /** Reflections of the golden-hour sky (glass, brass, pools), prefiltered once with PMREM. */
-  setEnvironment: (renderer: WebGLRenderer) => void;
-  dispose: () => void;
-};
+/*
+ * The procedural world, as plain three.js factories: sky, terrain, water, palms, trees and the
+ * fallback architecture. SceneWorld.tsx mounts them in the React Three Fiber scene and owns their
+ * lifetime; nothing here needs a renderer except buildSkyEnvironment.
+ */
 
 /**
  * Sky light on every PBR surface. Tuned against the posters (mean frame luminance within ~1%
@@ -73,7 +61,7 @@ export const ENVIRONMENT_INTENSITY = 0.08;
 export const REFLECTIVE_ENV_INTENSITY = 1;
 
 /** Metals and polished glass in the baked model get the sky reflection at full strength. */
-function applyReflections(root: Object3D, env: WebGLRenderTarget["texture"] | null): void {
+export function applyReflections(root: Object3D, env: WebGLRenderTarget["texture"] | null): void {
   root.traverse((o) => {
     const mesh = o as Mesh;
     if (!mesh.isMesh) return;
@@ -101,12 +89,27 @@ const SUN: Record<SceneVariant, SunSetup> = {
 /** Light rides a few degrees above the visible sun so the ground still reads at golden hour. */
 const LIGHT_LIFT_DEG = 4.5;
 
+/** The golden-hour sun: a warm directional light, with one large shadow map on the high tier. */
+export const SUN_LIGHT = {
+  color: "#ffa65c",
+  intensity: 4.2,
+  distance: 700,
+  shadow: { mapSize: 4096, extent: 330, near: 10, far: 1600, bias: -0.0004, normalBias: 0.25, radius: 3 },
+} as const;
+/** Soft fill from the sky above and the warm ground below. */
+export const HEMISPHERE_LIGHT = { sky: "#ffe0bf", ground: "#6f6446", intensity: 1.8 } as const;
+
 export function sunDirection(variant: SceneVariant, liftDeg = 0): Vector3 {
   const s = SUN[variant];
   const el = ((s.elevationDeg + liftDeg) * Math.PI) / 180;
   const h = Math.cos(el);
   const len = Math.hypot(s.azimuthX, s.azimuthZ);
   return new Vector3((s.azimuthX / len) * h, Math.sin(el), (s.azimuthZ / len) * h).normalize();
+}
+
+/** Where the sun light sits: along the lifted sun direction, aimed at the origin. */
+export function sunLightPosition(variant: SceneVariant): Vector3 {
+  return sunDirection(variant, LIGHT_LIFT_DEG).multiplyScalar(SUN_LIGHT.distance);
 }
 
 // Palette (sRGB hex, converted to linear by Color).
@@ -139,7 +142,11 @@ export function paletteHex(): Record<keyof typeof C, string> {
   return Object.fromEntries(Object.entries(C).map(([k, c]) => [k, `#${c.getHexString()}`])) as Record<keyof typeof C, string>;
 }
 
-const HAZE = new Color("#e6ae86");
+/** Dusty golden-hour haze: the fog colour and the clear colour behind the sky dome. */
+export const HAZE_COLOR = "#e6ae86";
+const HAZE = new Color(HAZE_COLOR);
+/** Exponential fog density (Shatt sits lower and hazier). */
+export const fogDensity = (variant: SceneVariant): number => (variant === "shatt" ? 0.00085 : 0.00072);
 
 /** Art-directed golden-hour sky (a physical model turns teal opposite a low sun). */
 const SKY = {
@@ -238,7 +245,9 @@ void main() {
 }
 `;
 
-function buildSky(sunDir: Vector3): { mesh: Mesh; material: ShaderMaterial } {
+export type Sky = { mesh: Mesh; material: ShaderMaterial };
+
+export function buildSky(sunDir: Vector3): Sky {
   const material = new ShaderMaterial({
     uniforms: {
       uSunDir: { value: sunDir.clone() },
@@ -265,7 +274,7 @@ function buildSky(sunDir: Vector3): { mesh: Mesh; material: ShaderMaterial } {
 
 // ---------------------------------------------------------------- terrain
 
-function buildTerrain(variant: SceneVariant, tier: QualityTier): Mesh {
+export function buildTerrain(variant: SceneVariant, tier: QualityTier): Mesh {
   const size = 3600;
   const seg = tier === "high" ? 300 : 170;
   const geo = new PlaneGeometry(size, size, seg, seg);
@@ -386,7 +395,7 @@ export function createWaterMaterial(sunDir: Vector3, variant: SceneVariant): Sha
       uZenith: { value: SKY.zenith.clone().multiplyScalar(1.4) },
       uDeep: { value: new Color(variant === "zaitun" ? "#24352c" : "#203029") },
       uFogColor: { value: HAZE.clone() },
-      uFogDensity: { value: 0 },
+      uFogDensity: { value: fogDensity(variant) },
       uChop: { value: variant === "zaitun" ? 1.3 : 1.0 },
     },
     vertexShader: WATER_VERT,
@@ -394,7 +403,8 @@ export function createWaterMaterial(sunDir: Vector3, variant: SceneVariant): Sha
   });
 }
 
-function buildWater(variant: SceneVariant, material: ShaderMaterial): Mesh {
+/** The river surface: one wide quad along the channel. */
+export function buildWater(variant: SceneVariant, material: ShaderMaterial): Mesh {
   const r = riverGeometryParams(variant);
   const depth = r.width + 220;
   const geo = new PlaneGeometry(3600, depth, 1, 1);
@@ -402,6 +412,16 @@ function buildWater(variant: SceneVariant, material: ShaderMaterial): Mesh {
   geo.translate(0, 0, r.near + r.width / 2);
   const mesh = new Mesh(geo, material);
   mesh.name = "river";
+  return mesh;
+}
+
+/** The reflecting pool in the central garden. It shares the river's water material. */
+export function buildGardenPool(material: ShaderMaterial): Mesh {
+  const geo = new PlaneGeometry(8, 60);
+  geo.rotateX(-Math.PI / 2);
+  geo.translate(0, PAD_Y + 0.3, -46);
+  const mesh = new Mesh(geo, material);
+  mesh.name = "garden-pool";
   return mesh;
 }
 
@@ -532,14 +552,29 @@ function instanceTrees(
   return mesh;
 }
 
-function buildPalms(variant: SceneVariant, tier: QualityTier, disposables: Array<{ dispose: () => void }>): Object3D[] {
+/** Instanced planting: the meshes to mount, and one call that frees everything they use. */
+export type Planting = { objects: InstancedMesh[]; dispose: () => void };
+
+function planting(objects: InstancedMesh[]): Planting {
+  return {
+    objects,
+    dispose() {
+      for (const mesh of objects) {
+        mesh.geometry.dispose();
+        (mesh.material as Material).dispose();
+        mesh.dispose(); // the instance buffers
+      }
+    },
+  };
+}
+
+export function buildPalms(variant: SceneVariant, tier: QualityTier): Planting {
   const palms = palmPositions(variant, tier === "high" ? 1800 : 700);
   const trunkGeo = palmTrunkGeometry();
   const crownGeo = palmCrownGeometry();
   const trunkMat = new MeshStandardMaterial({ vertexColors: true, roughness: 1 });
   // A touch of emission reads as light passing through backlit fronds.
   const crownMat = new MeshStandardMaterial({ vertexColors: true, roughness: 0.72, side: DoubleSide, emissive: new Color("#3d4416"), emissiveIntensity: 0.55 });
-  disposables.push(trunkGeo, crownGeo, trunkMat, crownMat);
   const q = new Quaternion();
   const up = new Vector3(0, 1, 0);
   const s = new Vector3();
@@ -580,16 +615,16 @@ function buildPalms(variant: SceneVariant, tier: QualityTier, disposables: Array
     crowns.setColorAt(i, tint.setRGB(v, v * (0.96 + t.scale * 0.04), v * 0.9));
   });
   if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
-  return [trunks, crowns];
+  return planting([trunks, crowns]);
 }
 
-function buildRoundTrees(variant: SceneVariant, tier: QualityTier, disposables: Array<{ dispose: () => void }>): Object3D[] {
+/** Round-crowned trees: olives across Zaitun's foothills, a few shade trees elsewhere. */
+export function buildRoundTrees(variant: SceneVariant, tier: QualityTier): Planting {
   const count = variant === "zaitun" ? (tier === "high" ? 2600 : 900) : 72;
   const trees = treePositions(variant, count);
   const { trunk, crown } = roundTreeGeometry();
   const trunkMat = new MeshStandardMaterial({ vertexColors: true, roughness: 1 });
   const crownMat = new MeshStandardMaterial({ color: variant === "zaitun" ? "#7f8b62" : "#4a6230", roughness: 0.9 });
-  disposables.push(trunk, crown, trunkMat, crownMat);
   const q = new Quaternion();
   const up = new Vector3(0, 1, 0);
   const s = new Vector3();
@@ -598,7 +633,7 @@ function buildRoundTrees(variant: SceneVariant, tier: QualityTier, disposables: 
     q.setFromAxisAngle(up, t.rotation);
     m.compose(p.set(t.x, t.y - 0.1, t.z), q, s.setScalar(t.scale * (variant === "zaitun" ? 1.15 : 1)));
   };
-  return [instanceTrees(trees, trunk, trunkMat, place, "tree-trunks"), instanceTrees(trees, crown, crownMat, place, "tree-crowns")];
+  return planting([instanceTrees(trees, trunk, trunkMat, place, "tree-trunks"), instanceTrees(trees, crown, crownMat, place, "tree-crowns")]);
 }
 
 // ---------------------------------------------------------------- architecture
@@ -776,117 +811,41 @@ export function buildArchitecture(): Mesh {
   return mesh;
 }
 
-// ---------------------------------------------------------------- world
+// ---------------------------------------------------------------- environment
 
-export function buildWorld({ variant, tier }: { variant: SceneVariant; tier: QualityTier }): World {
-  const scene = new Scene();
-  const disposables: Array<{ dispose: () => void }> = [];
-  const sunDir = sunDirection(variant);
-
-  scene.fog = new FogExp2(HAZE.clone(), variant === "shatt" ? 0.00085 : 0.00072);
-  scene.background = HAZE.clone();
-
-  const sky = buildSky(sunDir);
-  scene.add(sky.mesh);
-  disposables.push(sky.mesh.geometry, sky.material);
-
-  const hemi = new HemisphereLight(new Color("#ffe0bf"), new Color("#6f6446"), 1.8);
-  scene.add(hemi);
-
-  const sun = new DirectionalLight(new Color("#ffa65c"), 4.2);
-  sun.position.copy(sunDirection(variant, LIGHT_LIFT_DEG)).multiplyScalar(700);
-  sun.target.position.set(0, 0, 0);
-  scene.add(sun, sun.target);
-  if (tier === "high") {
-    sun.castShadow = true;
-    sun.shadow.mapSize.set(4096, 4096);
-    const cam = sun.shadow.camera;
-    cam.left = -330;
-    cam.right = 330;
-    cam.top = 330;
-    cam.bottom = -330;
-    cam.near = 10;
-    cam.far = 1600;
-    sun.shadow.bias = -0.0004;
-    sun.shadow.normalBias = 0.25;
-    sun.shadow.radius = 3;
+/**
+ * Reflections of the golden-hour sky (glass, brass, pools), prefiltered once with PMREM. Only
+ * the sky is rendered, so the environment never depends on the camera or the compound, and the
+ * sun disc is left out: its highlight comes from the directional light. The caller disposes
+ * the returned target.
+ */
+export function buildSkyEnvironment(renderer: WebGLRenderer, sky: Sky): WebGLRenderTarget {
+  const envScene = new Scene();
+  const envSky = sky.material.clone();
+  envSky.uniforms.uSunDisc.value = 0;
+  const skyCopy = new Mesh(sky.mesh.geometry, envSky);
+  skyCopy.scale.copy(sky.mesh.scale);
+  skyCopy.frustumCulled = false;
+  envScene.add(skyCopy);
+  const pmrem = new PMREMGenerator(renderer);
+  try {
+    return pmrem.fromScene(envScene, 0.02, 0.1, 100, { size: 256 });
+  } finally {
+    pmrem.dispose();
+    envSky.dispose();
   }
-
-  const terrain = buildTerrain(variant, tier);
-  disposables.push(terrain.geometry, terrain.material as Material);
-  scene.add(terrain);
-
-  const waterMat = createWaterMaterial(sunDir, variant);
-  const water = buildWater(variant, waterMat);
-  disposables.push(water.geometry, waterMat);
-  scene.add(water);
-
-  // Reflecting pool in the central garden shares the water shader.
-  const poolGeo = new PlaneGeometry(8, 60);
-  poolGeo.rotateX(-Math.PI / 2);
-  poolGeo.translate(0, PAD_Y + 0.3, -46);
-  const pool = new Mesh(poolGeo, waterMat);
-  pool.name = "garden-pool";
-  disposables.push(poolGeo);
-  scene.add(pool);
-
-  for (const o of buildPalms(variant, tier, disposables)) scene.add(o);
-  for (const o of buildRoundTrees(variant, tier, disposables)) scene.add(o);
-  // Procedural fallback, shown until (or unless) the baked model arrives.
-  const procedural = buildArchitecture();
-  scene.add(procedural);
-  let architecture: Object3D = procedural;
-  let envTarget: WebGLRenderTarget | null = null;
-
-  const fog = scene.fog as FogExp2;
-  waterMat.uniforms.uFogDensity.value = fog.density;
-  waterMat.uniforms.uFogColor.value = fog.color;
-
-  return {
-    scene,
-    sun,
-    water,
-    sunDirection: sunDir,
-    update(timeSec: number) {
-      waterMat.uniforms.uTime.value = timeSec;
-      sky.material.uniforms.uTime.value = timeSec;
-    },
-    setArchitecture(object: Object3D) {
-      if (object === architecture) return;
-      scene.remove(architecture);
-      disposeObject(architecture);
-      architecture = object;
-      scene.add(object);
-      if (envTarget) applyReflections(object, envTarget.texture);
-    },
-    setEnvironment(renderer: WebGLRenderer) {
-      // Only the sky, so the environment never depends on the camera or the compound.
-      const envScene = new Scene();
-      const envSky = sky.material.clone();
-      envSky.uniforms.uSunDisc.value = 0; // the sun's highlight comes from the directional light
-      const skyCopy = new Mesh(sky.mesh.geometry, envSky);
-      skyCopy.scale.copy(sky.mesh.scale);
-      skyCopy.frustumCulled = false;
-      envScene.add(skyCopy);
-      const pmrem = new PMREMGenerator(renderer);
-      envTarget?.dispose();
-      envTarget = pmrem.fromScene(envScene, 0.02, 0.1, 100, { size: 256 });
-      pmrem.dispose();
-      envSky.dispose();
-      scene.environment = envTarget.texture;
-      scene.environmentIntensity = ENVIRONMENT_INTENSITY;
-      applyReflections(architecture, envTarget.texture);
-    },
-    dispose() {
-      for (const d of disposables) d.dispose();
-      disposeObject(architecture); // (never the shared env map: disposeObject skips envMap)
-
-      envTarget?.dispose();
-      envTarget = null;
-      scene.environment = null;
-      sun.shadow.map?.dispose();
-      scene.clear();
-    },
-  };
 }
 
+/** Lights a scene with the prefiltered sky (null removes it again). */
+export function setSceneEnvironment(scene: Scene, texture: WebGLRenderTarget["texture"] | null): void {
+  scene.environment = texture;
+  if (texture) scene.environmentIntensity = ENVIRONMENT_INTENSITY;
+}
+
+/** The longest step the sky and water advance in one frame, so a stalled tab resumes smoothly. */
+const MAX_STEP_SECONDS = 0.1;
+
+/** Moves an animated material (the sky's clouds, the water) forward by one frame. */
+export function advanceTime(material: ShaderMaterial, deltaSeconds: number): void {
+  material.uniforms.uTime.value += Math.min(deltaSeconds, MAX_STEP_SECONDS);
+}
