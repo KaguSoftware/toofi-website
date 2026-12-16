@@ -24,7 +24,11 @@ Conventions
   linked duplicates, so the instanced copies share one AO bake.
 - One shared 2048 trim-sheet atlas (base colour, ORM, normal) on UV0. Large faces are cut
   on a world-space grid so every face maps inside its atlas cell, keeping the trim sheet
-  seamless. Ambient occlusion only, baked in Cycles onto UV1 (Smart UV Project, see lightmap_uv).
+  seamless. Every CC0 source shows at its real-world scale, at 200-285 px/m (REGIONS).
+  Ambient occlusion only, baked in Cycles onto UV1 (Smart UV Project, see lightmap_uv).
+- Surfaces (SURFACES, the names the modelling code uses) sample an atlas region; the vertex
+  colour COLOR_0 carries each surface's palette tint and its dust (dirt at wall bases, a film
+  on upward faces), and glTF multiplies it into the base colour in the browser and in Cycles.
 """
 
 import json
@@ -32,6 +36,7 @@ import math
 import os
 import sys
 import time
+import zlib
 
 import bmesh
 import bpy
@@ -74,7 +79,21 @@ def srgb(hexstr):
     return np.array([int(h[i : i + 2], 16) / 255 for i in (0, 2, 4)])
 
 
-# The `C` palette in components/sawad/scene/world.ts. Region means must match these.
+def to_linear(c):
+    c = np.asarray(c, dtype=np.float64)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def to_srgb(c):
+    c = np.clip(np.asarray(c, dtype=np.float64), 0, 1)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
+
+
+def hex_of(c):
+    return "#" + "".join(f"{round(float(v) * 255):02x}" for v in c)
+
+
+# The `C` palette in components/sawad/scene/world.ts. Surface means must match these.
 PALETTE = {
     "cream": "#ecdfc7",
     "creamShade": "#dccaa8",
@@ -90,33 +109,116 @@ PALETTE = {
     "slab": "#efe6d5",
 }
 
-# Trim-sheet regions: square (x, y, size) in pixels from the bottom-left, the CC0 source,
-# the palette colour, world size of one tile in metres, mean roughness, detail contrast.
-REGIONS = {
-    "plaster_cream": dict(rect=(0, 0, 1024), src="white_stucco", color="cream", cell=4.0, rough=0.88, contrast=0.55),
-    "plaster_shade": dict(rect=(1024, 0, 1024), src="white_stucco", color="creamShade", cell=4.0, rough=0.88, contrast=0.55),
-    "paving": dict(rect=(0, 1024, 1024), src="PavingStones128", color="stone", cell=4.0, rough=0.82, contrast=0.4),
-    "limestone": dict(rect=(1024, 1024, 512), src="Travertine009", color="parapet", cell=3.0, rough=0.62, contrast=0.45),
-    "hedge": dict(rect=(1024, 1536, 512), src="@hedge", color="hedge", cell=1.5, rough=0.9, contrast=1.0),
-    "wall": dict(rect=(1536, 1024, 256), src="white_stucco", color="wall", cell=4.0, rough=0.9, contrast=0.55),
-    "courtyard": dict(rect=(1792, 1024, 256), src="PavingStones128", color="courtyard", cell=2.0, rough=0.8, contrast=0.5),
-    "lattice": dict(rect=(1536, 1280, 256), src="@lattice", color="wood", cell=0.6, rough=0.7, contrast=0.0),
-    "stone": dict(rect=(1792, 1280, 256), src="Travertine009", color="stone", cell=3.0, rough=0.7, contrast=0.6),
-    "slab": dict(rect=(1536, 1536, 256), src="Travertine009", color="slab", cell=2.0, rough=0.62, contrast=0.35),
-    "timber": dict(rect=(1792, 1536, 256), src="fine_grained_wood", color="wood", cell=1.5, rough=0.58, contrast=0.8),
-    "mosaic": dict(rect=(1536, 1792, 256), src="Tiles070", color="pool", cell=1.0, rough=0.12, contrast=0.6),
+# The amenities' own colours (gym, courts, playground). world.ts has no entry for them because
+# the procedural scene never draws them, so they are reported apart (materials.amenityPalette)
+# and checked here, by the same 2/255 rule.
+AMENITY_PALETTE = {
+    "court": "#5f7a62",  # sage acrylic: the olive family of the hedges, quiet beside the cream
+    "courtLine": "#ece6d8",  # warm white line paint, never a pure-white trap
+    "rubber": "#b07a55",  # terracotta poured rubber under the play structures
+    "fence": "#3d3128",  # dark bronze powder coat, like the window frames
+    "net": "#2f2b27",  # charcoal polyester
 }
-REGION_NAMES = list(REGIONS)
+COLORS = {**PALETTE, **AMENITY_PALETTE}
+
+# Dust is the site's own dry earth (world.ts `earthDry`), carried onto walls and paving by the
+# summer wind: it settles in crevices, rises up the walls from the ground and films the tops.
+DUST = "#b89c72"
+
+# Atlas regions: the texture content. Square rect (x, y, size) in pixels from the bottom-left;
+# the CC0 source (or @procedural); the source's real tile size in metres (`real`) and how many
+# source tiles span one cell per side (`repeat`), so every source shows at its true scale; the
+# cell's world size in metres; mean roughness; detail contrast; `dust` (0..1) settling into the
+# source's crevices; `breakup` (roughness noise) and `mottle` (colour noise); `streaks` (vertical
+# dust run-off below ledges, on walls) and `stains` (sparse soft-edged patches: water marks,
+# scuffs, oil and gum on paving), both pulling toward GRIME, a darker dust.
+# Texel density, (size - 2 * pad) / cell, is 200..285 px/m for every opaque surface on the 2048
+# sheet (half that on the low tier). Only the alpha-cut screens and meshes go higher, because
+# their thin bars need the pixels. Free: three 128 cells at (1920, 1792), (1792, 1920), (1920, 1920).
+REGIONS = {
+    "plaster": dict(rect=(0, 0, 1024), src="white_stucco", real=2.0, repeat=2, cell=4.0, color="cream", rough=0.88, contrast=0.55, dust=0.25, streaks=0.6, stains=0.15),
+    "paving": dict(rect=(1024, 0, 1024), src="PavingStones128", real=3.5, repeat=1, cell=3.5, color="stone", rough=0.82, contrast=0.4, dust=0.6, breakup=0.035, stains=0.5),
+    "travertine": dict(rect=(0, 1024, 512), src="Travertine009", real=1.2, repeat=2, cell=2.4, color="parapet", rough=0.62, contrast=0.45, dust=0.3, streaks=0.45, stains=0.15),
+    # The boulevard pavers at 4/7 scale: smaller setts for the courtyards.
+    "courtyard": dict(rect=(512, 1024, 512), src="PavingStones128", real=3.5, repeat=1, cell=2.0, color="courtyard", rough=0.8, contrast=0.5, dust=0.6, stains=0.5),
+    "hedge": dict(rect=(0, 1536, 512), src="@hedge", cell=2.0, color="hedge", rough=0.9, contrast=1.0, mottle=0.0),
+    "court": dict(rect=(512, 1536, 512), src="Asphalt031", real=2.0, repeat=1, cell=2.0, color="court", rough=0.78, contrast=0.3, dust=0.2, mottle=0.004, stains=0.3),
+    "rubber": dict(rect=(1024, 1024, 512), src="rubberized_track", real=2.0, repeat=1, cell=2.0, color="rubber", rough=0.92, contrast=0.45, dust=0.25, stains=0.35),
+    "mosque_floor": dict(rect=(1536, 1024, 512), src="patterned_terracotta_tiling", real=2.15, repeat=1, cell=2.15, color="slab", rough=0.55, contrast=0.5, dust=0.4, stains=0.35),
+    "lattice": dict(rect=(1024, 1536, 256), src="@lattice", cell=0.6, color="wood", rough=0.7, contrast=0.0),
+    "timber": dict(rect=(1280, 1536, 256), src="fine_grained_wood", real=0.6, repeat=2, cell=1.2, color="wood", rough=0.58, contrast=0.45, streaks=0.3, stains=0.2),
+    "mosaic": dict(rect=(1024, 1792, 256), src="Tiles070", real=0.6, repeat=2, cell=1.2, color="pool", rough=0.12, contrast=0.6, breakup=0.03),
+    "zellige": dict(rect=(1280, 1792, 256), src="@zellige", cell=1.0, color="pool", rough=0.2, contrast=0.7, dust=0.3, breakup=0.03, stains=0.15),
+    "fence": dict(rect=(1536, 1536, 256), src="@fence", cell=0.5, color="fence", rough=0.5, contrast=0.0),
+    "net": dict(rect=(1792, 1536, 256), src="@net", cell=0.54, color="net", rough=0.85, contrast=0.0),
+    "jali": dict(rect=(1536, 1792, 256), src="@jali", cell=0.6, color="parapet", rough=0.62, contrast=0.0),
+    "paint": dict(rect=(1792, 1792, 128), src="@paint", cell=0.5, color="courtLine", rough=0.6, contrast=0.0),
+}
+ALPHA_SOURCES = ("@lattice", "@jali", "@fence", "@net")
+
+# Modelling surfaces: what the modelling code puts on faces (SLOT["..."]). Each samples one atlas
+# region. Surfaces that share a region with a lighter one (shade plaster and the boundary wall on
+# the cream stucco; slab and plinth stone on the travertine) reach their own palette colour
+# through the vertex colour COLOR_0, which glTF multiplies into the base colour. `grime` is how
+# far dust darkens a wall toward the dust colour at ground level (fading out by GRIME_HEIGHT).
+# The first twelve keep their historic order, so their slot indices never move.
+SURFACES = {
+    "plaster_cream": dict(region="plaster", color="cream", grime=0.6),
+    "plaster_shade": dict(region="plaster", color="creamShade", grime=0.6),
+    "paving": dict(region="paving", color="stone", grime=0.35),
+    "limestone": dict(region="travertine", color="parapet", grime=0.45),
+    "hedge": dict(region="hedge", color="hedge"),
+    "wall": dict(region="plaster", color="wall", grime=0.65),
+    "courtyard": dict(region="courtyard", color="courtyard", grime=0.35),
+    "lattice": dict(region="lattice", color="wood"),
+    "stone": dict(region="travertine", color="stone", grime=0.75),
+    "slab": dict(region="travertine", color="slab", grime=0.22),
+    "timber": dict(region="timber", color="wood", grime=0.3),
+    "mosaic": dict(region="mosaic", color="pool"),
+    # The amenities (track 1A): sports surface, line paint, playground rubber, court fence and
+    # net, the mosque's glazed star tile band, forecourt floor and pierced limestone screen.
+    "court": dict(region="court", color="court"),
+    "court_line": dict(region="paint", color="courtLine"),
+    "rubber": dict(region="rubber", color="rubber"),
+    "fence": dict(region="fence", color="fence"),
+    "net": dict(region="net", color="net"),
+    "zellige": dict(region="zellige", color="pool", grime=0.15),
+    "mosque_floor": dict(region="mosque_floor", color="slab", grime=0.2),
+    "jali": dict(region="jali", color="parapet"),
+}
+SURFACE_NAMES = list(SURFACES)
+# Alpha-cut surfaces take the asset's second (MASK) material.
+MASKED = {name for name, s in SURFACES.items() if REGIONS[s["region"]]["src"] in ALPHA_SOURCES}
+# Linear COLOR_0 multiplier per surface (palette tint), filled in by build_atlas().
+SLOT_TINT = {name: np.ones(3) for name in SURFACE_NAMES}
+GRIME_HEIGHT = 1.2  # m above the ground where splash-back dust has faded out
+GRIME_KNEE = 0.45  # m: a second edge loop, so the dust hugs the ground instead of fading linearly
+GRIME_CURVE = 1.8  # falloff exponent between the ground and GRIME_HEIGHT
+DUST_FILM = 0.16  # dust on the upward faces above the ground: copings, sills, roofs, terraces
+AO_DIRT = 0.45  # how far the darkest baked corners (reveals, wall feet, under copings) go toward GRIME
+GRIME = "#7d6648"  # dust darkened by damp and time: streaks, stains, corner dirt
+MATERIALS_REPORT = {}
+
+
+def region_of(surface):
+    return REGIONS[SURFACES[surface]["region"]]
 
 
 def pad_for(size):
     return 16 if size >= 1024 else 8
 
 
-def inner_rect_uv(name):
-    x, y, s = REGIONS[name]["rect"]
+def inner_rect_uv(region):
+    x, y, s = REGIONS[region]["rect"]
     p = pad_for(s)
     return (x + p) / ATLAS, (y + p) / ATLAS, (s - 2 * p) / ATLAS
+
+
+def texel_density(region):
+    """Atlas pixels per metre on the 2048 sheet."""
+    r = REGIONS[region]
+    s = r["rect"][2]
+    return (s - 2 * pad_for(s)) / r["cell"]
 
 
 def load_pixels(path):
@@ -159,6 +261,55 @@ def normals_from_height(hf, strength):
     return n * 0.5 + 0.5
 
 
+def periodic_noise(n, lo, hi, seed, slope=1.0):
+    """Tileable fractal noise, about N(0, 1): white noise shaped in the frequency domain to
+    lo..hi whole cycles per tile with a 1/f^slope falloff. Only whole cycles, so it wraps
+    seamlessly inside its atlas cell."""
+    rng = np.random.default_rng(seed)
+    f = np.fft.fftfreq(n) * n
+    r = np.hypot(f[:, None], f[None, :])
+    amp = np.where((r >= lo) & (r <= hi), 1 / np.maximum(r, 1) ** slope, 0.0)
+    field = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * amp))
+    return (field - field.mean()) / max(field.std(), 1e-9)
+
+
+def crevice_mask(maps, lum):
+    """0 on the open surface, rising to 1 deep in grout lines and pores: from the source's AO,
+    else its height map, else (at half strength) its darkest colour."""
+    if "ao" in maps:
+        c, weight = 1 - maps["ao"], 1.0
+    elif "height" in maps:
+        c, weight = -maps["height"], 1.0
+    else:
+        c, weight = -lum, 0.5
+    # High-pass (wrap-around blur, 1/24 of the tile): dust fills pores and joints, not the
+    # broad shading some AO maps carry, which would read as cloudy blotches.
+    n = c.shape[0]
+    f = np.fft.fftfreq(n)
+    sigma = n / 24
+    blur = np.exp(-2 * (math.pi * sigma) ** 2 * (f[:, None] ** 2 + f[None, :] ** 2))
+    c = c - np.real(np.fft.ifft2(np.fft.fft2(c) * blur))
+    p50, p98 = np.percentile(c, [50, 98])
+    # The floor keeps a source without real pores from being stretched to a full mask.
+    return np.clip((c - p50) / max(p98 - p50, 0.1), 0, 1) * weight
+
+
+def weighted_mean(rgb, weights):
+    return (rgb * weights[..., None]).sum((0, 1)) / weights.sum()
+
+
+def solve_tint(texels, weights, target_hex, iterations=8):
+    """The linear COLOR_0 multiplier that moves a region's mean colour (measured in sRGB, like
+    the palette) onto another palette colour. Returns (multiplier, resulting mean)."""
+    lin = to_linear(texels)
+    goal = to_linear(srgb(target_hex))
+    ratio = np.ones(3)
+    for _ in range(iterations):
+        mean = weighted_mean(to_srgb(lin * ratio), weights)
+        ratio = ratio * goal / np.maximum(to_linear(mean), 1e-9)
+    return ratio, weighted_mean(to_srgb(lin * ratio), weights)
+
+
 def procedural_hedge(n):
     """Clipped leafy hedge: overlapping leaf domes on a torus (tileable)."""
     rng = np.random.default_rng(7)
@@ -184,9 +335,19 @@ def procedural_hedge(n):
         tb[top] = rng.uniform(-1, 1)
         tint[np.ix_(rows, cols)] = tb
     shade = 0.55 + 0.45 * hf + 0.12 * tint
-    color = np.repeat(shade[..., None], 3, -1)
-    rough = 0.9 - 0.15 * hf
-    return color, normals_from_height(hf, 3.0), rough
+    return dict(color=np.repeat(shade[..., None], 3, -1), normal=normals_from_height(hf, 3.0), rough=0.9 - 0.15 * hf, crevice=1 - hf)
+
+
+def unit_coords(n, per_side):
+    """Pixel-centre coordinates in [-0.5, 0.5) of a per_side x per_side grid of units, plus each
+    pixel's unit index (for per-tile variation)."""
+    v, u = (np.mgrid[0:n, 0:n] + 0.5) / n * per_side
+    return u % 1 - 0.5, v % 1 - 0.5, np.floor(u).astype(int), np.floor(v).astype(int)
+
+
+def star_distance(x, y, r):
+    """Signed distance to an eight-point star (two squares, one turned 45 degrees), < 0 inside."""
+    return np.minimum(np.maximum(np.abs(x), np.abs(y)) - r, (np.abs(x) + np.abs(y)) / math.sqrt(2) - r)
 
 
 def procedural_lattice(n):
@@ -207,10 +368,200 @@ def procedural_lattice(n):
     alpha = (d < w).astype(np.float32)
     hf = np.clip(1 - d / w, 0, 1)
     color = np.repeat((0.85 + 0.15 * hf)[..., None], 3, -1)
-    return color, normals_from_height(hf * 2.0, 1.0), np.full((n, n), 0.7, np.float32), alpha
+    return dict(color=color, normal=normals_from_height(hf * 2.0, 1.0), rough=np.full((n, n), 0.7, np.float32), alpha=alpha)
+
+
+def procedural_jali(n):
+    """Pierced limestone screen for the mosque: an eight-point star opening per 0.3 m unit and a
+    small diamond where four units meet, with chamfered (bevelled) stone around each opening."""
+    x, y, _, _ = unit_coords(n, 2)
+    star = star_distance(x, y, 0.27)
+    diamond = (np.abs(np.abs(x) - 0.5) + np.abs(np.abs(y) - 0.5)) / math.sqrt(2) - 0.07
+    d = np.minimum(star, diamond)  # < 0: open
+    alpha = (d > 0).astype(np.float32)
+    hf = np.clip(d / 0.05, 0, 1)
+    color = np.repeat((0.9 + 0.1 * hf)[..., None], 3, -1)
+    return dict(color=color, normal=normals_from_height(hf, 2.5), rough=0.66 - 0.06 * hf, alpha=alpha, crevice=1 - hf)
+
+
+def wire_grid(n, per_side, width):
+    """Distance field and round wire profile of a square grid of wires (`width` in unit fractions)."""
+    x, y, _, _ = unit_coords(n, per_side)
+    d = np.minimum(0.5 - np.abs(x), 0.5 - np.abs(y))  # 0 on a wire's centre line
+    profile = np.sqrt(np.clip(1 - (d / (width / 2)) ** 2, 0, 1))
+    return d, profile
+
+
+def procedural_fence(n):
+    """Welded square mesh for the court fences: 50 mm squares, 6 mm wire (alpha-cut)."""
+    d, profile = wire_grid(n, 10, 0.12)
+    alpha = (profile > 0).astype(np.float32)
+    return dict(color=np.repeat((0.8 + 0.2 * profile)[..., None], 3, -1), normal=normals_from_height(profile, 3.0), rough=np.full((n, n), 0.5, np.float32), alpha=alpha)
+
+
+def procedural_net(n):
+    """Knotted square net: 45 mm squares, 3 mm cord, a knot at every crossing (alpha-cut)."""
+    x, y, _, _ = unit_coords(n, 12)
+    d, profile = wire_grid(n, 12, 0.08)
+    knot = np.sqrt(np.clip(1 - (np.hypot(np.abs(x) - 0.5, np.abs(y) - 0.5) / 0.09) ** 2, 0, 1))
+    hf = np.maximum(profile, knot)
+    alpha = (hf > 0).astype(np.float32)
+    return dict(color=np.repeat((0.75 + 0.25 * hf)[..., None], 3, -1), normal=normals_from_height(hf, 3.0), rough=np.full((n, n), 0.85, np.float32), alpha=alpha)
+
+
+def procedural_zellige(n):
+    """Glazed star tiles (khatam) for the mosque band: a 0.25 m eight-point star tile and the
+    cross tile between, in two glaze depths, each tile its own slightly different firing, with
+    sunken grout joints. No CC0 library has an Islamic geometric tile, so it is drawn here."""
+    x, y, iu, iv = unit_coords(n, 4)
+    star = star_distance(x, y, 0.3)
+    edge = np.minimum(0.5 - np.abs(x), 0.5 - np.abs(y))
+    grout_d = np.minimum(np.abs(star), edge)
+    grout = np.clip(1 - grout_d / 0.025, 0, 1)
+    rng = np.random.default_rng(11)
+    firing = rng.uniform(-1, 1, (4, 4, 2))[iv % 4, iu % 4]  # per tile: star, cross
+    glaze = np.where(star < 0, 0.62 + 0.07 * firing[..., 0], 1.0 + 0.06 * firing[..., 1])
+    shade = glaze * (1 - 0.55 * grout)
+    hf = 1 - grout
+    return dict(color=np.repeat(shade[..., None], 3, -1), normal=normals_from_height(hf, 2.0), rough=0.12 + 0.7 * grout, crevice=grout)
+
+
+def procedural_paint(n):
+    """Line paint: flat, with a faint brushed grain."""
+    grain = periodic_noise(n, 8, 48, 5) * 0.02
+    return dict(color=np.repeat((1 + grain)[..., None], 3, -1), normal=normals_from_height(grain, 2.0), rough=np.full((n, n), 0.6, np.float32))
+
+
+PROCEDURAL = {
+    "@hedge": procedural_hedge,
+    "@lattice": procedural_lattice,
+    "@jali": procedural_jali,
+    "@fence": procedural_fence,
+    "@net": procedural_net,
+    "@zellige": procedural_zellige,
+    "@paint": procedural_paint,
+}
+
+
+def source_maps(src, n, repeat, cache):
+    """A CC0 source tiled `repeat` x `repeat` and resized to n: color, normal, rough and the
+    optional ao and height maps."""
+    if src not in cache:
+        folder = os.path.join(TEXTURES, src)
+        cache[src] = {k: load_pixels(os.path.join(folder, f"{k}.jpg")) for k in ("color", "normal", "rough", "ao", "height") if os.path.exists(os.path.join(folder, f"{k}.jpg"))}
+    maps = {}
+    for k, a in cache[src].items():
+        tiled = np.tile(a, (repeat, repeat, 1)) if repeat > 1 else a
+        maps[k] = resize(tiled, n)
+    normal = maps["normal"][..., :3] * 2 - 1
+    normal /= np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1e-6)
+    out = dict(color=maps["color"][..., :3], normal=normal * 0.5 + 0.5, rough=maps["rough"][..., 0])
+    for k in ("ao", "height"):
+        if k in maps:
+            out[k] = maps[k][..., 0]
+    return out
+
+
+def smoothstep(e0, e1, x):
+    t = np.clip((x - e0) / (e1 - e0), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def weathering(n, seed, streaks, stains):
+    """0..1 weathering mask, tileable: vertical run-off streaks (long in v, narrow in u: dust
+    washed down a wall by the winter rain), gathered in a few bands rather than everywhere, plus
+    sparse soft-edged stains. Rows are v, so streaks get low frequencies down axis 0."""
+    out = np.zeros((n, n))
+    if streaks:
+        # Individual run-off streaks: sharp where the water leaves a ledge, thinning and fading
+        # as they run down, a little wavy; gathered in a few bands. Rows grow with v (up).
+        rng = np.random.default_rng(seed + 11)
+        bands = smoothstep(-0.3, 1.0, periodic_noise(n, 1, 3, seed + 12))
+        rows = np.arange(n)
+        for _ in range(int(120 * streaks)):
+            x0, top = rng.uniform(0, n, 2)
+            length = rng.uniform(0.12, 0.45) * n
+            width = rng.uniform(0.005, 0.016) * n
+            strength = rng.uniform(0.35, 0.8) * bands[int(top) % n, int(x0) % n]
+            t = ((top - rows) % n) / length  # 0 at the ledge, 1 at the tail
+            along = np.where(t <= 1, (1 - np.clip(t, 0, 1)) ** 1.6 * smoothstep(0, 0.03, t), 0.0)
+            x = x0 + 0.0015 * n * np.sin(rows * rng.uniform(0.01, 0.03) + rng.uniform(0, 6.3))
+            cols = np.arange(int(-4 * width) - 3, int(4 * width) + 4)
+            grid = (np.floor(x)[:, None] + cols[None, :]).astype(int)
+            du = grid - x[:, None]
+            across = np.exp(-((du / np.maximum(width * (1 - 0.5 * np.clip(t, 0, 1)), 0.6)[:, None]) ** 2))
+            np.add.at(out, (np.repeat(rows, len(cols)), (grid % n).ravel()), (strength * along[:, None] * across).ravel())
+        out = np.clip(out, 0, 1) * streaks
+    if stains:
+        patches = smoothstep(0.6, 2.4, periodic_noise(n, 2, 9, seed + 13, slope=1.4))
+        speckle = smoothstep(2.2, 3.0, periodic_noise(n, 12, 60, seed + 14, slope=0.5))
+        out += stains * (patches + 0.6 * speckle)
+    return np.clip(out, 0, 1)
+
+
+def region_tile(name, r, n, cache):
+    """One region's tile, n x n: tinted base colour (+ alpha), ORM and normal, with the
+    imperfection pass (colour mottling, roughness breakup, dust in the crevices)."""
+    seed = zlib.crc32(name.encode())
+    if r["src"].startswith("@"):
+        maps = PROCEDURAL[r["src"]](n)
+    else:
+        maps = source_maps(r["src"], n, r.get("repeat", 1), cache)
+    color, normal, rough = maps["color"], maps["normal"], maps["rough"]
+    alpha = maps.get("alpha")
+    weights = alpha if alpha is not None else np.ones((n, n))
+    lum = color @ np.array([0.2126, 0.7152, 0.0722])
+    crevice = maps["crevice"] if "crevice" in maps else crevice_mask(maps, lum)
+    # Tint: the palette colour times a luminance detail map with mean 1, mottled by low-frequency
+    # colour noise (stains, uneven weathering), so nothing is CG-uniform within a cell.
+    detail = 1 + r["contrast"] * (lum / max(lum.mean(), 1e-6) - 1)
+    mottle = 1 + r.get("mottle", 0.007) * periodic_noise(n, 3, 24, seed)
+    target = srgb(COLORS[r["color"]])
+    tinted = np.clip(target[None, None, :] * (detail * mottle)[..., None], 0, 1)
+    # Dust settles into grout lines and pores, filling them (shallower normals, rougher).
+    k = (crevice * r.get("dust", 0.0) * 0.7)[..., None]
+    tinted = tinted * (1 - k) + srgb(DUST)[None, None, :] * k
+    # Weathering: streaks and stains toward the darker GRIME, a little rougher where they are.
+    wmask = weathering(n, seed, r.get("streaks", 0.0), r.get("stains", 0.0))
+    kw = (wmask * 0.4)[..., None]
+    tinted = tinted * (1 - kw) + srgb(GRIME)[None, None, :] * kw
+    flat = np.array([0.5, 0.5, 1.0])
+    normal = normal * (1 - 0.5 * k) + flat * 0.5 * k
+    normal = (normal * 2 - 1) / np.maximum(np.linalg.norm(normal * 2 - 1, axis=-1, keepdims=True), 1e-6) * 0.5 + 0.5
+    for _ in range(4):  # undo clipping drift so the mean lands on the palette
+        mean = weighted_mean(tinted, weights)
+        tinted = np.clip(tinted * (target / np.maximum(mean, 1e-6)), 0, 1)
+    breakup = r.get("breakup", 0.05) * periodic_noise(n, 1, 5, seed + 1)
+    rmap = np.clip(r["rough"] + (rough - rough.mean()) * 0.6 + breakup + 0.12 * k[..., 0] + 0.08 * wmask, 0.05, 1)
+    if alpha is not None:
+        # Transparent texels keep the surface colour so filtering never darkens the edges.
+        tinted = np.where(alpha[..., None] > 0, tinted, target[None, None, :])
+    one = np.ones((n, n))
+    return dict(
+        base=np.concatenate([tinted, (alpha if alpha is not None else one)[..., None]], -1),
+        orm=np.stack([one, rmap, np.zeros((n, n)), one], -1),
+        normal=np.concatenate([normal, one[..., None]], -1),
+        weights=weights,
+    )
+
+
+def check_atlas_layout():
+    """Regions inside the sheet, never overlapping; every surface on an existing region."""
+    taken = np.zeros((ATLAS // 128, ATLAS // 128), bool)
+    for name, r in REGIONS.items():
+        x, y, s = r["rect"]
+        assert x % 128 == 0 and y % 128 == 0 and s % 128 == 0 and x + s <= ATLAS and y + s <= ATLAS, name
+        block = taken[y // 128 : (y + s) // 128, x // 128 : (x + s) // 128]
+        assert not block.any(), f"atlas region {name} overlaps another"
+        block[:] = True
+    for name, s in SURFACES.items():
+        assert s["region"] in REGIONS, name
+        assert s["color"] in COLORS, name
+    return int(taken.sum()) * 128 * 128 / ATLAS**2
 
 
 def build_atlas():
+    usage = check_atlas_layout()
     base = np.zeros((ATLAS, ATLAS, 4), np.float32)
     orm = np.zeros((ATLAS, ATLAS, 4), np.float32)
     nrm = np.zeros((ATLAS, ATLAS, 4), np.float32)
@@ -220,49 +571,41 @@ def build_atlas():
     orm[..., 1] = 0.9
     base[..., :3] = srgb(PALETTE["cream"])  # unused cells: a neutral colour, so mips never bleed black
     cache = {}
-    report = {}
+    tiles = {}
     for name, r in REGIONS.items():
         x, y, s = r["rect"]
         p = pad_for(s)
-        n = s - 2 * p
-        alpha = None
-        if r["src"] == "@hedge":
-            color, normal, rough = procedural_hedge(n)
-        elif r["src"] == "@lattice":
-            color, normal, rough, alpha = procedural_lattice(n)
+        tile = region_tile(name, r, s - 2 * p, cache)
+        tiles[name] = tile
+        base[y : y + s, x : x + s] = wrap_pad(tile["base"], p)
+        orm[y : y + s, x : x + s] = wrap_pad(tile["orm"], p)
+        nrm[y : y + s, x : x + s] = wrap_pad(tile["normal"], p)
+    # Each surface's mean colour; surfaces sharing a lighter region get a COLOR_0 tint.
+    palette, amenity = {}, {}
+    for name, s in SURFACES.items():
+        r = REGIONS[s["region"]]
+        tile = tiles[s["region"]]
+        texels, weights = tile["base"][::2, ::2, :3], tile["weights"][::2, ::2]
+        if s["color"] == r["color"]:
+            tint, mean = np.ones(3), weighted_mean(texels, weights)
         else:
-            if r["src"] not in cache:
-                folder = os.path.join(TEXTURES, r["src"])
-                cache[r["src"]] = {k: load_pixels(os.path.join(folder, f"{k}.jpg")) for k in ("color", "normal", "rough")}
-            src = cache[r["src"]]
-            color = resize(src["color"], n)[..., :3]
-            normal = resize(src["normal"], n)[..., :3]
-            nv = normal * 2 - 1
-            nv /= np.maximum(np.linalg.norm(nv, axis=-1, keepdims=True), 1e-6)
-            normal = nv * 0.5 + 0.5
-            rough = resize(src["rough"], n)[..., 0]
-        # Tint: palette colour times a luminance detail map with mean 1, so the region's
-        # average base colour is the palette colour (in sRGB, like the C palette).
-        lum = color @ np.array([0.2126, 0.7152, 0.0722])
-        detail = 1 + r["contrast"] * (lum / max(lum.mean(), 1e-6) - 1)
-        target = srgb(PALETTE[r["color"]])
-        tinted = np.clip(target[None, None, :] * detail[..., None], 0, 1)
-        weights = alpha if alpha is not None else np.ones_like(lum)
-        for _ in range(4):  # undo clipping drift so the mean lands on the palette
-            mean = (tinted * weights[..., None]).sum((0, 1)) / weights.sum()
-            tinted = np.clip(tinted * (target / np.maximum(mean, 1e-6)), 0, 1)
-        mean = (tinted * weights[..., None]).sum((0, 1)) / weights.sum()
-        report[name] = {"key": r["color"], "palette": PALETTE[r["color"]], "mean": "#" + "".join(f"{round(c * 255):02x}" for c in mean)}
-        rmap = np.clip(r["rough"] + (rough - rough.mean()) * 0.6, 0.05, 1)
-        if alpha is not None:
-            # Transparent texels keep the lattice colour so filtering never darkens the edges.
-            tinted = np.where(alpha[..., None] > 0, tinted, target[None, None, :])
-        tile_base = np.concatenate([tinted, (alpha if alpha is not None else np.ones_like(lum))[..., None]], -1)
-        tile_orm = np.stack([np.ones_like(rmap), rmap, np.zeros_like(rmap), np.ones_like(rmap)], -1)
-        tile_nrm = np.concatenate([normal, np.ones_like(lum)[..., None]], -1)
-        base[y : y + s, x : x + s] = wrap_pad(tile_base, p)
-        orm[y : y + s, x : x + s] = wrap_pad(tile_orm, p)
-        nrm[y : y + s, x : x + s] = wrap_pad(tile_nrm, p)
+            tint, mean = solve_tint(texels, weights, COLORS[s["color"]])
+            assert (tint <= 1.0005).all(), f"{name} needs a lighter region than {s['region']} (tint {tint})"
+            tint = np.minimum(tint, 1.0)
+        SLOT_TINT[name] = tint
+        off = np.abs(np.round(mean * 255) - np.round(srgb(COLORS[s["color"]]) * 255)).max()
+        assert off <= 2, f"{name} mean {hex_of(mean)} is {off}/255 off its palette colour {COLORS[s['color']]}"
+        entry = {"key": s["color"], "palette": COLORS[s["color"]], "mean": hex_of(mean), "region": s["region"]}
+        if s["color"] != r["color"]:
+            entry["tint"] = [round(float(c), 4) for c in tint]
+        (palette if s["color"] in PALETTE else amenity)[name] = entry
+    MATERIALS_REPORT.clear()
+    MATERIALS_REPORT.update(
+        amenityPalette=amenity,
+        dust=DUST,
+        atlasUsage=round(usage, 3),
+        regions={name: {"rect": list(r["rect"]), "src": r["src"], "cell": r["cell"], "texelDensity": round(texel_density(name), 1)} for name, r in REGIONS.items()},
+    )
     images = {}
     for key, data, colorspace in (("base", base, "sRGB"), ("orm", orm, "Non-Color"), ("normal", nrm, "Non-Color")):
         img = bpy.data.images.new(f"atlas-{key}", ATLAS, ATLAS, alpha=True)
@@ -272,15 +615,15 @@ def build_atlas():
         img.file_format = "PNG"
         img.save()
         images[key] = img
-    log("atlas written", {k: v["mean"] for k, v in report.items()})
-    return images, report
+    log("atlas written", {k: v["mean"] for k, v in {**palette, **amenity}.items()})
+    return images, palette
 
 
 # ------------------------------------------------------------------ modelling helpers
 
-# Material slots used while modelling: one per atlas region, then the special materials.
+# Material slots used while modelling: one per surface (SURFACES), then the special materials.
 SPECIAL = ["glass", "clear", "brass", "bronze", "emissive"]
-SLOTS = REGION_NAMES + SPECIAL
+SLOTS = SURFACE_NAMES + SPECIAL
 SLOT = {name: i for i, name in enumerate(SLOTS)}
 TMP_MATS = []
 
@@ -813,11 +1156,11 @@ def drop_hidden_bottoms(bm, ground_y):
 
 
 def cell_split_and_uv(bm):
-    """Cut every face on its region's world grid, then planar-project UV0 into the atlas
-    cell, so each region tiles seamlessly inside the trim sheet."""
+    """Cut every face on its surface's world grid (the atlas region's cell), then planar-project
+    UV0 into that cell, so each region tiles seamlessly inside the trim sheet."""
     eps = 1e-4
-    for slot_index, name in enumerate(REGION_NAMES):
-        cell = REGIONS[name]["cell"]
+    for slot_index, name in enumerate(SURFACE_NAMES):
+        cell = region_of(name)["cell"]
         for axis in range(3):
             faces = [f for f in bm.faces if f.material_index == slot_index]
             if not faces:
@@ -844,13 +1187,13 @@ def cell_split_and_uv(bm):
     uv = bm.loops.layers.uv.verify()
     for f in bm.faces:
         f.normal_update()
-        if f.material_index >= len(REGION_NAMES):
+        if f.material_index >= len(SURFACE_NAMES):
             for l in f.loops:
                 l[uv].uv = (0.0, 0.0)
             continue
-        name = REGION_NAMES[f.material_index]
-        cell = REGIONS[name]["cell"]
-        ux, uy, us = inner_rect_uv(name)
+        name = SURFACE_NAMES[f.material_index]
+        cell = region_of(name)["cell"]
+        ux, uy, us = inner_rect_uv(SURFACES[name]["region"])
         n = f.normal
         ax = max(range(3), key=lambda i: abs(n[i]))
         if ax == 1:
@@ -865,6 +1208,116 @@ def cell_split_and_uv(bm):
             u = min(1.0, max(0.0, l.vert.co[pu] / cell - cu))
             v = min(1.0, max(0.0, l.vert.co[pv] / cell - cv))
             l[uv].uv = (ux + u * us, uy + v * us)
+
+
+# ------------------------------------------------------------------ surface colour: tint and dust
+
+def grime_cuts(bm, ground_y):
+    """Horizontal edge loops at GRIME_KNEE and GRIME_HEIGHT across the walls that cross them,
+    so the dust at their base has vertex rows to follow its curve and fade out on."""
+    grimy = {SLOT[n] for n, s in SURFACES.items() if s.get("grime")}
+    for h in (GRIME_KNEE, GRIME_HEIGHT):
+        c = ground_y + h
+        cut = [
+            f
+            for f in bm.faces
+            if f.material_index in grimy
+            and abs(f.normal.y) < 0.5
+            and min(v.co.y for v in f.verts) < c - 1e-4
+            and max(v.co.y for v in f.verts) > c + 1e-4
+        ]
+        if cut:
+            geom = list({e for f in cut for e in f.edges}) + cut + list({v for f in cut for v in f.verts})
+            bmesh.ops.bisect_plane(bm, geom=geom, dist=1e-5, plane_co=Vector((0, c, 0)), plane_no=Vector((0, 1, 0)))
+
+
+def dust_weight(surface, normal_y, height):
+    """How far (0..1) a face corner moves toward the dust colour: splash-back dust on walls,
+    strongest at the ground and gone by GRIME_HEIGHT (curved by GRIME_CURVE), and a light film on upward faces above
+    the ground. Hedges, pool mosaic and the alpha-cut screens stay clean."""
+    s = SURFACES[surface]
+    if abs(normal_y) < 0.5:
+        return s.get("grime", 0.0) * min(1.0, max(0.0, 1 - height / GRIME_HEIGHT)) ** GRIME_CURVE
+    if normal_y > 0.7 and height > 0.3 and surface not in MASKED and s["region"] not in ("hedge", "mosaic"):
+        return DUST_FILM
+    return 0.0
+
+
+def surface_colors(bm, ground_y):
+    """COLOR_0 per face corner: the surface's palette tint times its dust. glTF multiplies base
+    colour by COLOR_0, so the browser and Cycles show the same dirt. A multiply can only darken,
+    so dust moves each channel toward the dust colour where that is darker (it always is for
+    the light stone and plaster that carry grime). Glass, metals and lights stay white."""
+    layer = bm.loops.layers.float_color.get("Color") or bm.loops.layers.float_color.new("Color")
+    dust = to_linear(srgb(DUST))
+    toward = {}
+    for name, s in SURFACES.items():
+        albedo = to_linear(srgb(COLORS[s["color"]]))
+        toward[name] = 1 - np.clip(dust / np.maximum(albedo, 1e-6), 0, 1)
+    n_surfaces = len(SURFACE_NAMES)
+    for f in bm.faces:
+        if f.material_index >= n_surfaces:
+            for loop in f.loops:
+                loop[layer] = (1.0, 1.0, 1.0, 1.0)
+            continue
+        name = SURFACE_NAMES[f.material_index]
+        tint = SLOT_TINT[name]
+        for loop in f.loops:
+            w = dust_weight(name, f.normal.y, loop.vert.co.y - ground_y)
+            c = tint * (1 - w * toward[name])
+            loop[layer] = (float(c[0]), float(c[1]), float(c[2]), 1.0)
+
+
+def instance_tint(key):
+    """Deterministic per-copy colour multiplier (linear RGB): value 1 ± 5 % and a slight
+    warm/cool shift of ± 1.8 %, centred on 1 so the palette means hold on average. Keyed by a
+    stable name (e.g. "villa-07"), so a rebuild never reshuffles which house is lighter."""
+    h = zlib.crc32(key.encode())
+    a = (h & 0xFFFF) / 0xFFFF * 2 - 1
+    b = (h >> 16) / 0xFFFF * 2 - 1
+    value, warm = 1 + 0.05 * a, 0.018 * b
+    return (value * (1 + warm), value, value * (1 - warm))
+
+
+def apply_instance_tint(obj, key=None):
+    """Stores the copy's tint as the object colour, which the atlas materials read through
+    Object Info in Cycles/EEVEE renders (use_instance_tint). glTF has no per-object colour:
+    for the web the same values ship as EXT_mesh_gpu_instancing `_COLOR_0`, which three's
+    GLTFLoader turns into instanceColor."""
+    tint = instance_tint(key or obj.name)
+    obj.color = (*tint, 1.0)
+    return tint
+
+
+def ao_dirt(me, ao_image):
+    """Dirt where the baked AO is dark: window reveals, wall feet, corners and the undersides of
+    copings collect grime. Multiplies COLOR_0 of the atlas faces (material 0) toward GRIME by up
+    to AO_DIRT, from the AO sampled at each corner's UV1. Run after the bake."""
+    if ao_image is None or "Color" not in me.color_attributes or "UV1" not in me.uv_layers:
+        return
+    w, h = ao_image.size
+    px = np.empty(w * h * 4, np.float32)
+    ao_image.pixels.foreach_get(px)
+    ao = px.reshape(h, w, 4)[..., 0]
+    n = len(me.loops)
+    uv = np.empty(n * 2, np.float32)
+    me.uv_layers["UV1"].data.foreach_get("uv", uv)
+    uv = uv.reshape(n, 2)
+    a = ao[np.clip((uv[:, 1] * h).astype(int), 0, h - 1), np.clip((uv[:, 0] * w).astype(int), 0, w - 1)]
+    mat = np.empty(len(me.polygons), np.int32)
+    me.polygons.foreach_get("material_index", mat)
+    counts = np.empty(len(me.polygons), np.int32)
+    me.polygons.foreach_get("loop_total", counts)
+    atlas = np.repeat(mat == 0, counts)
+    weight = AO_DIRT * smoothstep(0.85, 0.35, a) * atlas
+    colours = me.color_attributes["Color"]
+    c = np.empty(n * 4, np.float32)
+    colours.data.foreach_get("color", c)
+    c = c.reshape(n, 4)
+    # The step from the light cream toward grime; darker surfaces get the same relative darkening.
+    toward = 1 - np.clip(to_linear(srgb(GRIME)) / to_linear(srgb(PALETTE["cream"])), 0, 1)
+    c[:, :3] *= 1 - weight[:, None] * toward[None, :]
+    colours.data.foreach_set("color", c.ravel())
 
 
 # ------------------------------------------------------------------ materials
@@ -904,7 +1357,27 @@ def plain_material(name, color, rough, metal, emissive=None, alpha=None):
     return m
 
 
+def socket(sockets, identifier):
+    """A node socket by identifier (Mix nodes repeat names such as "A" across data types)."""
+    return next(s for s in sockets if s.identifier == identifier)
+
+
+def multiply_node(nt, a, b, name):
+    """RGBA multiply at factor 1: the form the glTF exporter reads as factor x COLOR_0 x texture."""
+    mix = nt.nodes.new("ShaderNodeMix")
+    mix.name = name
+    mix.data_type = "RGBA"
+    mix.blend_type = "MULTIPLY"
+    socket(mix.inputs, "Factor_Float").default_value = 1.0
+    nt.links.new(a, socket(mix.inputs, "A_Color"))
+    nt.links.new(b, socket(mix.inputs, "B_Color"))
+    return socket(mix.outputs, "Result_Color")
+
+
 def atlas_material(name, atlas, ao_image, mask=False):
+    """Trim-sheet material: base colour = atlas x COLOR_0 (palette tint and dust), roughness and
+    metallic from the ORM atlas, the shared normal atlas, and the asset's AO bake on UV1.
+    An unlinked `instance-tint` multiply (x Object Info colour) waits for use_instance_tint()."""
     m, nt, bsdf = principled(name)
     uv0 = nt.nodes.new("ShaderNodeUVMap")
     uv0.uv_map = "UVMap"
@@ -916,7 +1389,12 @@ def atlas_material(name, atlas, ao_image, mask=False):
     tex_nrm.image = atlas["normal"]
     for t in (tex_base, tex_orm, tex_nrm):
         nt.links.new(uv0.outputs["UV"], t.inputs["Vector"])
-    nt.links.new(tex_base.outputs["Color"], bsdf.inputs["Base Color"])
+    vc = nt.nodes.new("ShaderNodeVertexColor")
+    vc.layer_name = "Color"
+    surface = multiply_node(nt, tex_base.outputs["Color"], vc.outputs["Color"], "surface-color")
+    nt.links.new(surface, bsdf.inputs["Base Color"])
+    info = nt.nodes.new("ShaderNodeObjectInfo")
+    multiply_node(nt, surface, info.outputs["Color"], "instance-tint")
     sep = nt.nodes.new("ShaderNodeSeparateColor")
     nt.links.new(tex_orm.outputs["Color"], sep.inputs["Color"])
     nt.links.new(sep.outputs["Green"], bsdf.inputs["Roughness"])
@@ -946,6 +1424,34 @@ def atlas_material(name, atlas, ao_image, mask=False):
     return m
 
 
+def shared_materials():
+    """The scalar materials every asset shares, in SPECIAL order. They stay untextured: the web
+    scene gives full sky reflections only to scalar metals and polished glass (world.ts
+    applyReflections), which is what makes the brass, bronze and glass read as real."""
+    return [
+        plain_material("glass", PALETTE["glass"], 0.05, 0.0),
+        plain_material("glass-clear", "#a9b7b0", 0.05, 0.0, alpha=0.28),
+        plain_material("brass", PALETTE["brass"], 0.35, 1.0),
+        plain_material("bronze", "#3d3128", 0.42, 0.85),
+        plain_material("lamp-glow", "#ffd9a8", 0.6, 0.0, emissive="#ffc987"),
+    ]
+
+
+def use_instance_tint(materials, enabled=True):
+    """Switches the atlas materials between the exported graph (atlas x COLOR_0) and the render
+    graph that also multiplies each copy's object colour (apply_instance_tint). Turn it on only
+    for Cycles/EEVEE renders (film, stills, lookdev) and off before a glTF export: the exporter
+    cannot read Object Info and would drop the base colour texture."""
+    for m in materials:
+        nt = m.node_tree
+        tint = nt.nodes.get("instance-tint")
+        if tint is None:
+            continue
+        bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        source = socket(tint.outputs, "Result_Color") if enabled else socket(nt.nodes["surface-color"].outputs, "Result_Color")
+        nt.links.new(source, bsdf.inputs["Base Color"])
+
+
 # ------------------------------------------------------------------ objects, transforms
 
 TO_BLENDER = Matrix.Rotation(math.radians(90), 4, "X")  # three (x, y, z) -> blender (x, -z, y)
@@ -958,7 +1464,9 @@ def to_blender_co(x, y, z):
 def finish_mesh(asset_name, bm, ground_y=0.0):
     bm.normal_update()
     drop_hidden_bottoms(bm, ground_y)
+    grime_cuts(bm, ground_y)
     cell_split_and_uv(bm)
+    surface_colors(bm, ground_y)
     for f in bm.faces:
         f.smooth = False
     me = bpy.data.meshes.new(asset_name)
@@ -987,13 +1495,13 @@ def lightmap_uv(obj):
 
 
 def assign_final_materials(me, mats):
-    """Map modelling slots (regions + specials) to the asset's final materials."""
-    lattice = SLOT["lattice"]
+    """Map modelling slots (surfaces + specials) to the asset's final materials: the atlas
+    material, its alpha-cut twin for the MASKED surfaces, then the specials."""
     remap = []
     for i, name in enumerate(SLOTS):
-        if i == lattice:
+        if name in MASKED:
             remap.append(1)
-        elif i < len(REGION_NAMES):
+        elif i < len(SURFACE_NAMES):
             remap.append(0)
         else:
             remap.append(2 + SPECIAL.index(name))
@@ -1117,6 +1625,8 @@ def make_asset(name, build, shared, atlas, screens=None):
     assign_final_materials(me, mats)
     ground = 0.0 if name != "site" else PAD_Y
     ao_img = bake_ao(obj, name, AO_SIZE, ground)
+    if BAKE:
+        ao_dirt(me, ao_img)
     for m in mats[:2]:
         for node in m.node_tree.nodes:
             if node.type == "TEX_IMAGE" and node.image == ao:
@@ -1145,13 +1655,7 @@ def main():
     reset_scene()
     setup_cycles()
     atlas, palette_report = build_atlas()
-    shared = [
-        plain_material("glass", PALETTE["glass"], 0.05, 0.0),
-        plain_material("glass-clear", "#a9b7b0", 0.05, 0.0, alpha=0.28),
-        plain_material("brass", PALETTE["brass"], 0.35, 1.0),
-        plain_material("bronze", "#3d3128", 0.42, 0.85),
-        plain_material("lamp-glow", "#ffd9a8", 0.6, 0.0, emissive="#ffc987"),
-    ]
+    shared = shared_materials()
     sizes = {p["type"]: p for p in LAYOUT["villas"]}
     templates = {}
     triangles = {}
@@ -1223,6 +1727,7 @@ def main():
             {"name": e.name, "position": [round(e.location.x, 4), round(e.location.z, 4), round(-e.location.y, 4)]} for e in empties
         ],
         "palette": palette_report,
+        "materials": MATERIALS_REPORT,
         "triangles": triangles,
         "lamps": k,
         "tier": TIER,
