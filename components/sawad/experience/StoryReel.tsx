@@ -5,7 +5,7 @@ import { reportError } from "@/lib/monitoring";
 import type { ViewId } from "../scene/types";
 import { INTRO_SECONDS, approach, scrollToPosition } from "./beats";
 import { playsReel } from "../scene/capability";
-import { REEL_FPS, TOUR_FRAMES, openingPosition, playableCodecs, reelFileOf, reelShape, reelSources, tourTime, type ReelCodec } from "./reel";
+import { REEL_FPS, TOUR_FRAMES, bestCodec, openingPosition, playableCodecs, reelFileOf, reelShape, reelSources, tourTime, type ReelCodec } from "./reel";
 import type { RigState, ScrollState } from "./types";
 
 export type StoryReelProps = {
@@ -103,7 +103,7 @@ export default function StoryReel({ view, playing, active = true, scroll, rig, o
   const address = useCallback(
     (video: HTMLVideoElement, part: "opening" | "tour") => {
       const codecs = (st.current.codecs ??= playableCodecs(video));
-      return reelSources(view, reelShape(window.innerWidth, window.innerHeight), codecs[0])[part];
+      return reelSources(view, reelShape(window.innerWidth, window.innerHeight), bestCodec(part, codecs))[part];
     },
     [view],
   );
@@ -117,7 +117,7 @@ export default function StoryReel({ view, playing, active = true, scroll, rig, o
       if (video.getAttribute("src") !== failed) return true;
       const { codec, shape } = reelFileOf(failed ?? "");
       s.codecs = (s.codecs ?? playableCodecs(video)).filter((c) => c !== codec);
-      const next = s.codecs[0];
+      const next = bestCodec(part, s.codecs);
       if (codec === "h264" || !next) {
         fail(error, part);
         return false;
