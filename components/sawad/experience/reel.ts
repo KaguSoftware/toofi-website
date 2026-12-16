@@ -22,8 +22,11 @@ export const REEL_FPS = 30;
 /** The opening's length: the hold on the poster frame, then the sequence's first stretch at one second a second. */
 export const OPENING_SECONDS = INTRO_HOLD_SECONDS + INTRO_SECONDS;
 
-/** Tour frames for each sequence second: fine enough that a slow scroll moves a frame every few pixels. */
-export const TOUR_FRAMES_PER_UNIT = 10;
+/**
+ * Tour frames for each sequence second. Twenty puts the pictures about a metre of walking apart at
+ * street level; at ten a slow scroll moved in visible steps.
+ */
+export const TOUR_FRAMES_PER_UNIT = 20;
 export const TOUR_FRAMES = (STORY_END - INTRO_SECONDS) * TOUR_FRAMES_PER_UNIT;
 /** The tour file's length in seconds. */
 export const TOUR_SECONDS = TOUR_FRAMES / REEL_FPS;

@@ -13,7 +13,7 @@
  *   node scripts/blender/version-assets.mjs                # then: content hashes in the file names
  *
  * Per start view it records the opening (480 frames: the hold on the poster frame, then the flight
- * to the gate); in the first view's session it runs on into the tour (721 frames, ten per sequence
+ * to the gate); in the first view's session it runs on into the tour (1441 frames, twenty per sequence
  * second), so the tour's first frame is the frame every opening ends on. Frames go to
  * scripts/blender/out/reel/frames/ (not in git) as JPEG at 3840 x 2160; a frame already on disk is
  * drawn again (the scene's clock has to pass through it) but not read, so a stopped run resumes.
@@ -38,7 +38,9 @@ export const INTRO_HOLD_SECONDS = 2;
 export const INTRO_SECONDS = 14;
 export const STORY_END = 86;
 export const OPENING_SECONDS = INTRO_HOLD_SECONDS + INTRO_SECONDS;
-export const TOUR_FRAMES_PER_UNIT = 10;
+export const TOUR_FRAMES_PER_UNIT = 20;
+/** Tour frames for each second of the scene's clock: people and cars cover the same ground for a given scroll at any density. */
+export const TOUR_CLOCK_FPS = 3 * TOUR_FRAMES_PER_UNIT;
 export const TOUR_FRAMES = (STORY_END - INTRO_SECONDS) * TOUR_FRAMES_PER_UNIT;
 
 export const VIEWS = ["flight", "street", "terrace", "aerial"];
@@ -60,9 +62,9 @@ export function openingFrames() {
   return Array.from({ length: OPENING_SECONDS * REEL_FPS }, (_, k) => ({ part: "opening", index: k, seconds: k / REEL_FPS, position: openingPosition(k / REEL_FPS) }));
 }
 
-/** The tour's frames: the gate, then ten per sequence second to the final aerial, with the scene's clock running on from the opening. */
+/** The tour's frames: the gate, then TOUR_FRAMES_PER_UNIT per sequence second to the final aerial. The scene's clock runs on from the opening; the plants stand still. */
 export function tourFrames() {
-  return Array.from({ length: TOUR_FRAMES + 1 }, (_, k) => ({ part: "tour", index: k, seconds: OPENING_SECONDS + k / REEL_FPS, position: tourPosition(k) }));
+  return Array.from({ length: TOUR_FRAMES + 1 }, (_, k) => ({ part: "tour", index: k, seconds: OPENING_SECONDS + k / TOUR_CLOCK_FPS, position: tourPosition(k), still: true }));
 }
 
 /** Everything one page session draws, in order: the view's opening, then (once) the tour. */
@@ -90,8 +92,8 @@ export const outFile = (part, view, shape, dir = OUT_DIR, codec = "h264") => joi
  * AV1 and HEVC are set to the same VMAF as the H.264 files (each codec has its own scale of factors).
  */
 export const ENCODE = {
-  opening: { crf: { av1: 49, hevc: 30, h264: 28 }, gop: 60, bframes: 3 },
-  tour: { crf: { av1: 53, hevc: 35, h264: 31 }, gop: 10, bframes: 0 },
+  opening: { crf: { av1: 38, hevc: 26, h264: 25 }, gop: 60, bframes: 3 },
+  tour: { crf: { av1: 47, hevc: 32, h264: 29 }, gop: 10, bframes: 0 },
 };
 
 /**
@@ -164,10 +166,10 @@ export async function loadPlaywright() {
 /** Draws one frame in the page and returns it as JPEG bytes (base64), or nothing when `read` is false. */
 export async function drawFrame(page, frame, read) {
   return page.evaluate(
-    async ({ seconds, position, read }) => {
+    async ({ seconds, position, still, read }) => {
       const canvas = document.querySelector(".xp__canvas canvas");
       if (!canvas) throw new Error("no canvas");
-      window.__sawadReel.frame(seconds, position);
+      window.__sawadReel.frame(seconds, position, still);
       if (!read) return null;
       // Read in the task that drew it: the drawing buffer is not kept past the next paint.
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.96));
