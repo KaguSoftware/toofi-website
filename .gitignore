@@ -46,3 +46,4 @@ next-env.d.ts
 # sawad compound build (scripts/blender/build.sh): downloaded CC0 sources and intermediates
 /scripts/blender/textures/
 /scripts/blender/out/
+/scripts/blender/__pycache__/

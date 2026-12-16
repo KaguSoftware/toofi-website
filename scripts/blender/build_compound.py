@@ -39,6 +39,8 @@ import numpy as np
 from mathutils import Matrix, Vector
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)  # Blender's -P does not put the script's folder on sys.path
+import amenities  # noqa: E402  (scripts/blender/amenities.py: gym, courts, playground, mosque, parking)
 ARGS = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
 
 
@@ -1176,6 +1178,7 @@ def main():
     assign_final_materials(bench_me, [atlas_material("bench-atlas", atlas, None), atlas_material("bench-lattice", atlas, None, mask=True), *shared])
     triangles["lamp"] = tri_count(lamp_me)
     triangles["bench"] = tri_count(bench_me)
+    amenity_templates = amenities.build_all(sys.modules[__name__], shared, atlas, triangles)  # noqa: F841 (unplaced until 1B)
 
     # The templates were baked at the origin; now place the linked copies.
     for obj in [t[0] for t in templates.values()] + [t[1] for t in templates.values() if t[1]] + [apt]:
