@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: 1
+      # Placeholders, so no real key is needed here.
+      NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
+      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ci-placeholder-not-a-real-key
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # scripts/perf has its own packages, and its tests run with the rest.
+      - run: pnpm --dir scripts/perf install --frozen-lockfile --ignore-workspace
+      - run: npx next typegen
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run check:tests
+      # Same as test:coverage, with more time per test because this machine is slower.
+      - run: npx vitest run --coverage --testTimeout=30000
+      # Compile only: a full build reads page content from the live database.
+      - run: npx next build --experimental-build-mode compile
+      - name: Start it and open a page
+        run: |
+          pnpm start > server.log 2>&1 &
+          curl -sSfL --retry 15 --retry-connrefused --retry-delay 2 -o /dev/null http://localhost:3000/ || { cat server.log; exit 1; }
